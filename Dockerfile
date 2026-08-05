@@ -11,6 +11,11 @@ FROM base AS deps
 COPY package.json package-lock.json ./
 RUN npm ci
 
+# The runtime does not need the build tooling, only next, tsx and their deps.
+FROM base AS proddeps
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
 FROM base AS build
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
@@ -22,7 +27,7 @@ FROM base AS runner
 ENV NODE_ENV=production
 RUN addgroup -g 1001 -S nodejs && adduser -S studiepad -u 1001
 
-COPY --from=deps /app/node_modules ./node_modules
+COPY --from=proddeps /app/node_modules ./node_modules
 COPY --from=build /app/.next ./.next
 COPY --from=build /app/public ./public
 COPY package.json package-lock.json tsconfig.json next.config.ts ./
