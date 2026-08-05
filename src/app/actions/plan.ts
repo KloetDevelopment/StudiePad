@@ -12,6 +12,7 @@ import {
   goals,
   monitors,
   people,
+  requirementAssignments,
   requirements,
 } from '@/db/schema'
 import { requireViewer } from '@/lib/auth'
@@ -56,11 +57,24 @@ const goalInput = z.object({
   isPrimary: z.boolean().default(false),
 })
 
+const statusEnum = z.enum(['none', 'risk', 'option', 'planned', 'self', 'covered'])
+
+/** personId null is the row that stands in while nobody is assigned yet. */
+const assigneeInput = z.object({
+  personId: z.string().uuid().nullable(),
+  status: statusEnum,
+  note: optionalText(300),
+})
+
 const requirementInput = z.object({
   goalId: z.string().uuid(),
   title: trimmed(2, 160),
   description: optionalText(1000),
-  status: z.enum(['none', 'risk', 'option', 'planned', 'self', 'covered']),
+  /**
+   * Left out means "leave the people alone". An empty array is a deliberate
+   * "nobody", so a caller that simply forgets the field cannot wipe statuses.
+   */
+  assignees: z.array(assigneeInput).max(20).optional(),
 })
 
 const courseInput = z.object({
@@ -113,6 +127,15 @@ async function ownRequirement(requirementId: string, householdId: string) {
     .from(requirements)
     .innerJoin(goals, eq(goals.id, requirements.goalId))
     .where(and(eq(requirements.id, requirementId), eq(goals.householdId, householdId)))
+    .limit(1)
+  return !!row
+}
+
+async function ownPerson(personId: string, householdId: string) {
+  const [row] = await db
+    .select({ id: people.id })
+    .from(people)
+    .where(and(eq(people.id, personId), eq(people.householdId, householdId)))
     .limit(1)
   return !!row
 }
@@ -240,22 +263,77 @@ export async function createRequirement(input: unknown): Promise<ActionResult> {
       .from(requirements)
       .where(eq(requirements.goalId, data.goalId))
 
-    const [row] = await db
-      .insert(requirements)
-      .values({
-        goalId: data.goalId,
-        title: data.title,
-        description: data.description ?? null,
-        status: data.status,
-        sort: next,
-      })
-      .returning({ id: requirements.id })
+    const id = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .insert(requirements)
+        .values({
+          goalId: data.goalId,
+          title: data.title,
+          description: data.description ?? null,
+          sort: next,
+        })
+        .returning({ id: requirements.id })
+
+      await writeAssignees(tx, row.id, household.id, data.assignees ?? [])
+      return row.id
+    })
 
     touched()
-    return { ok: true, id: row.id }
+    return { ok: true, id }
   } catch (err) {
     return boom(err, 'De eis kon niet worden opgeslagen.')
   }
+}
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+/**
+ * Replaces the people on a requirement with exactly the given set. An empty set
+ * leaves one unassigned row behind, so a requirement always has a status.
+ */
+async function writeAssignees(
+  tx: Tx,
+  requirementId: string,
+  householdId: string,
+  input: { personId: string | null; status: string; note?: string | null }[],
+) {
+  const wanted = input.length > 0 ? input : [{ personId: null, status: 'none', note: null }]
+
+  // Only people from this household may be written, whatever the client sent.
+  const owned = new Set(
+    (
+      await tx
+        .select({ id: people.id })
+        .from(people)
+        .where(eq(people.householdId, householdId))
+    ).map((p) => p.id),
+  )
+
+  const seen = new Set<string>()
+  const rows = wanted
+    .filter((a) => a.personId === null || owned.has(a.personId))
+    .filter((a) => {
+      const key = a.personId ?? 'null'
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+
+  await tx.delete(requirementAssignments).where(eq(requirementAssignments.requirementId, requirementId))
+
+  if (rows.length === 0) {
+    await tx.insert(requirementAssignments).values({ requirementId, personId: null, status: 'none' })
+    return
+  }
+
+  await tx.insert(requirementAssignments).values(
+    rows.map((a) => ({
+      requirementId,
+      personId: a.personId,
+      status: a.status as 'none' | 'risk' | 'option' | 'planned' | 'self' | 'covered',
+      note: a.note ?? null,
+    })),
+  )
 }
 
 /** Adds several requirements at once. Used by the AI strategy panel. */
@@ -272,7 +350,7 @@ export async function createRequirements(
         z.object({
           title: trimmed(2, 160),
           description: optionalText(1000),
-          status: z.enum(['none', 'risk', 'option', 'planned', 'self', 'covered']).default('none'),
+          status: statusEnum.default('none'),
         }),
       )
       .min(1)
@@ -284,15 +362,28 @@ export async function createRequirements(
       .from(requirements)
       .where(eq(requirements.goalId, goalId))
 
-    await db.insert(requirements).values(
-      parsed.map((item, i) => ({
-        goalId,
-        title: item.title,
-        description: item.description ?? null,
-        status: item.status,
-        sort: next + i,
-      })),
-    )
+    await db.transaction(async (tx) => {
+      const created = await tx
+        .insert(requirements)
+        .values(
+          parsed.map((item, i) => ({
+            goalId,
+            title: item.title,
+            description: item.description ?? null,
+            sort: next + i,
+          })),
+        )
+        .returning({ id: requirements.id })
+
+      // The model does not know who will do what, so these land unassigned.
+      await tx.insert(requirementAssignments).values(
+        created.map((row, i) => ({
+          requirementId: row.id,
+          personId: null,
+          status: parsed[i].status,
+        })),
+      )
+    })
 
     touched()
     return { ok: true, data: { created: parsed.length } }
@@ -308,21 +399,141 @@ export async function updateRequirement(id: string, input: unknown): Promise<Act
     const data = requirementInput.parse(input)
     if (!(await ownGoal(data.goalId, household.id))) return fail('Dat doel bestaat niet.')
 
-    await db
-      .update(requirements)
-      .set({
-        goalId: data.goalId,
-        title: data.title,
-        description: data.description ?? null,
-        status: data.status,
-        updatedAt: new Date(),
-      })
-      .where(eq(requirements.id, id))
+    await db.transaction(async (tx) => {
+      await tx
+        .update(requirements)
+        .set({
+          goalId: data.goalId,
+          title: data.title,
+          description: data.description ?? null,
+          updatedAt: new Date(),
+        })
+        .where(eq(requirements.id, id))
+
+      if (data.assignees) await writeAssignees(tx, id, household.id, data.assignees)
+    })
 
     touched()
     return { ok: true, id }
   } catch (err) {
     return boom(err, 'De eis kon niet worden bijgewerkt.')
+  }
+}
+
+/** Flips one person's status on one requirement, straight from the card. */
+export async function setAssigneeStatus(input: unknown): Promise<ActionResult> {
+  try {
+    const { household } = await requireViewer()
+    const data = z
+      .object({
+        requirementId: z.string().uuid(),
+        personId: z.string().uuid().nullable(),
+        status: statusEnum,
+      })
+      .parse(input)
+
+    if (!(await ownRequirement(data.requirementId, household.id))) {
+      return fail('Die eis bestaat niet.')
+    }
+    if (data.personId && !(await ownPerson(data.personId, household.id))) {
+      return fail('Die persoon bestaat niet.')
+    }
+
+    const existing = await db
+      .select({ id: requirementAssignments.id })
+      .from(requirementAssignments)
+      .where(
+        and(
+          eq(requirementAssignments.requirementId, data.requirementId),
+          data.personId
+            ? eq(requirementAssignments.personId, data.personId)
+            : raw`${requirementAssignments.personId} is null`,
+        ),
+      )
+      .limit(1)
+
+    if (existing[0]) {
+      await db
+        .update(requirementAssignments)
+        .set({ status: data.status, updatedAt: new Date() })
+        .where(eq(requirementAssignments.id, existing[0].id))
+    } else {
+      await db.insert(requirementAssignments).values({
+        requirementId: data.requirementId,
+        personId: data.personId,
+        status: data.status,
+      })
+    }
+
+    // Once a real person is on it, the placeholder row is noise.
+    if (data.personId) {
+      await db
+        .delete(requirementAssignments)
+        .where(
+          and(
+            eq(requirementAssignments.requirementId, data.requirementId),
+            raw`${requirementAssignments.personId} is null`,
+          ),
+        )
+    }
+
+    touched()
+    return { ok: true, id: data.requirementId }
+  } catch (err) {
+    return boom(err, 'De status kon niet worden opgeslagen.')
+  }
+}
+
+/** Puts a person on a requirement, or takes them off it. */
+export async function setAssignee(input: unknown): Promise<ActionResult> {
+  try {
+    const { household } = await requireViewer()
+    const data = z
+      .object({
+        requirementId: z.string().uuid(),
+        personId: z.string().uuid(),
+        on: z.boolean(),
+      })
+      .parse(input)
+
+    if (!(await ownRequirement(data.requirementId, household.id))) {
+      return fail('Die eis bestaat niet.')
+    }
+    if (!(await ownPerson(data.personId, household.id))) return fail('Die persoon bestaat niet.')
+
+    if (data.on) {
+      return setAssigneeStatus({
+        requirementId: data.requirementId,
+        personId: data.personId,
+        status: 'none',
+      })
+    }
+
+    await db
+      .delete(requirementAssignments)
+      .where(
+        and(
+          eq(requirementAssignments.requirementId, data.requirementId),
+          eq(requirementAssignments.personId, data.personId),
+        ),
+      )
+
+    // Never leave a requirement without any status at all.
+    const [{ left }] = await db
+      .select({ left: raw<number>`count(*)::int` })
+      .from(requirementAssignments)
+      .where(eq(requirementAssignments.requirementId, data.requirementId))
+
+    if (left === 0) {
+      await db
+        .insert(requirementAssignments)
+        .values({ requirementId: data.requirementId, personId: null, status: 'none' })
+    }
+
+    touched()
+    return { ok: true, id: data.requirementId }
+  } catch (err) {
+    return boom(err, 'De persoon kon niet worden losgekoppeld.')
   }
 }
 
@@ -377,10 +588,7 @@ export async function createCourse(
           state: parsed.state,
           note: parsed.note ?? null,
         })
-        await tx
-          .update(requirements)
-          .set({ status: parsed.state === 'option' ? 'option' : 'planned', updatedAt: new Date() })
-          .where(and(eq(requirements.id, parsed.requirementId), raw`${requirements.status} = 'none'`))
+        await liftAssignee(tx, parsed.requirementId, parsed.personId, parsed.state)
       }
 
       return row.id
@@ -475,15 +683,62 @@ export async function linkCourse(input: unknown): Promise<ActionResult> {
       })
       .returning({ id: enrollments.id })
 
-    await db
-      .update(requirements)
-      .set({ status: data.state === 'option' ? 'option' : 'planned', updatedAt: new Date() })
-      .where(and(eq(requirements.id, data.requirementId), raw`${requirements.status} = 'none'`))
+    await db.transaction((tx) => liftAssignee(tx, data.requirementId, data.personId, data.state))
 
     touched()
     return { ok: true, id: row.id }
   } catch (err) {
     return boom(err, 'De koppeling kon niet worden gemaakt.')
+  }
+}
+
+/**
+ * Booking a course moves that one person off "niets gepland". Someone who was
+ * already further along keeps their status.
+ */
+async function liftAssignee(
+  tx: Tx,
+  requirementId: string,
+  personId: string | null,
+  state: string,
+) {
+  const next = state === 'option' ? 'option' : 'planned'
+
+  const [existing] = await tx
+    .select({ id: requirementAssignments.id, status: requirementAssignments.status })
+    .from(requirementAssignments)
+    .where(
+      and(
+        eq(requirementAssignments.requirementId, requirementId),
+        personId
+          ? eq(requirementAssignments.personId, personId)
+          : raw`${requirementAssignments.personId} is null`,
+      ),
+    )
+    .limit(1)
+
+  if (!existing) {
+    await tx
+      .insert(requirementAssignments)
+      .values({ requirementId, personId, status: next })
+    if (personId) {
+      await tx
+        .delete(requirementAssignments)
+        .where(
+          and(
+            eq(requirementAssignments.requirementId, requirementId),
+            raw`${requirementAssignments.personId} is null`,
+          ),
+        )
+    }
+    return
+  }
+
+  if (existing.status === 'none' || (existing.status === 'option' && next === 'planned')) {
+    await tx
+      .update(requirementAssignments)
+      .set({ status: next, updatedAt: new Date() })
+      .where(eq(requirementAssignments.id, existing.id))
   }
 }
 
@@ -523,7 +778,7 @@ export async function unlinkCourse(id: string): Promise<ActionResult> {
   try {
     const { household } = await requireViewer()
     const [owned] = await db
-      .select({ requirementId: enrollments.requirementId })
+      .select({ requirementId: enrollments.requirementId, personId: enrollments.personId })
       .from(enrollments)
       .innerJoin(requirements, eq(requirements.id, enrollments.requirementId))
       .innerJoin(goals, eq(goals.id, requirements.goalId))
@@ -533,20 +788,31 @@ export async function unlinkCourse(id: string): Promise<ActionResult> {
 
     await db.delete(enrollments).where(eq(enrollments.id, id))
 
-    // A requirement with nothing left on it goes back to being an open hole.
+    // With nothing left for this person, their side of the requirement is an
+    // open hole again. Someone who marked it done or self-taught keeps that.
     const [{ left }] = await db
       .select({ left: raw<number>`count(*)::int` })
       .from(enrollments)
-      .where(eq(enrollments.requirementId, owned.requirementId))
+      .where(
+        and(
+          eq(enrollments.requirementId, owned.requirementId),
+          owned.personId
+            ? eq(enrollments.personId, owned.personId)
+            : raw`${enrollments.personId} is null`,
+        ),
+      )
 
     if (left === 0) {
       await db
-        .update(requirements)
+        .update(requirementAssignments)
         .set({ status: 'none', updatedAt: new Date() })
         .where(
           and(
-            eq(requirements.id, owned.requirementId),
-            raw`${requirements.status} in ('planned','option','risk')`,
+            eq(requirementAssignments.requirementId, owned.requirementId),
+            owned.personId
+              ? eq(requirementAssignments.personId, owned.personId)
+              : raw`${requirementAssignments.personId} is null`,
+            raw`${requirementAssignments.status} in ('planned','option','risk')`,
           ),
         )
     }

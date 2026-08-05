@@ -82,6 +82,7 @@ export function Select({
   const [inner, setInner] = useState(defaultValue ?? '')
   const controlled = value !== undefined
   const current = controlled ? (value ?? '') : inner
+  const selected = options.find((o) => o.value === current)
 
   function handleChange(next: string) {
     if (!controlled) setInner(next)
@@ -90,7 +91,9 @@ export function Select({
 
   return (
     <RadixSelect.Root
-      value={current || undefined}
+      // Always a string, never undefined. Flipping between the two would hand
+      // control back to Radix halfway and lose the value.
+      value={current}
       onValueChange={handleChange}
       open={open}
       onOpenChange={setOpen}
@@ -105,7 +108,31 @@ export function Select({
         className={cx(TRIGGER, bad && fieldInvalidClass, className)}
       >
         <span className="flex min-w-0 items-center truncate">
-          <RadixSelect.Value placeholder={placeholder} />
+          {/*
+            The label is rendered here rather than left to Radix. Radix portals
+            the text out of the matching Select.Item, and this component only
+            mounts its Content while the menu is open, so the trigger would go
+            blank the moment the list closed.
+          */}
+          <RadixSelect.Value placeholder={placeholder}>
+            {selected ? (
+              <span className="inline-flex min-w-0 items-center gap-[10px]">
+                {selected.color ? (
+                  <span
+                    aria-hidden="true"
+                    className="block size-[8px] shrink-0"
+                    style={{ background: selected.color }}
+                  />
+                ) : null}
+                <span className="truncate">{selected.label}</span>
+              </span>
+            ) : (
+              // Radix only falls back to the placeholder on an empty value, so a
+              // value that is not in the list would leave the trigger blank.
+              // That happens when a person is removed while a form is open.
+              <span className="truncate text-mute-3">{placeholder}</span>
+            )}
+          </RadixSelect.Value>
         </span>
         <RadixSelect.Icon asChild>
           <span

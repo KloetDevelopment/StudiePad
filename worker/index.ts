@@ -70,14 +70,21 @@ async function claimDue(limit: number): Promise<MonitorRaw[]> {
   return rows
 }
 
-async function countDue(): Promise<number> {
-  const rows = await sql<{ due: number }[]>`
-    SELECT count(*)::int AS due
+type Standing = { due: number; failing: number }
+
+/**
+ * Twee getallen in één telling: hoeveel bewakingen aan de beurt zijn, en
+ * hoeveel er op dit moment vastlopen. Dat tweede getal is het antwoord op de
+ * vraag of het scrapen het nog doet.
+ */
+async function countStanding(): Promise<Standing> {
+  const rows = await sql<Standing[]>`
+    SELECT count(*) FILTER (WHERE next_check_at <= now())::int AS due,
+           count(*) FILTER (WHERE failure_count > 0)::int      AS failing
       FROM monitors
      WHERE enabled = true
-       AND next_check_at <= now()
   `
-  return rows[0]?.due ?? 0
+  return rows[0] ?? { due: 0, failing: 0 }
 }
 
 /* ------------------------------------------------------------------ pool -- */
@@ -144,17 +151,17 @@ function every(name: string, ms: number, job: () => Promise<void>): void {
 
 /* ---------------------------------------------------------------- health -- */
 
-let dueCache: { at: number; value: number | null } = { at: 0, value: null }
+let standingCache: { at: number; value: Standing | null } = { at: 0, value: null }
 
-async function dueNow(): Promise<number | null> {
-  if (Date.now() - dueCache.at < DUE_CACHE_MS) return dueCache.value
+async function standingNow(): Promise<Standing | null> {
+  if (Date.now() - standingCache.at < DUE_CACHE_MS) return standingCache.value
   try {
-    const value = await countDue()
-    dueCache = { at: Date.now(), value }
+    const value = await countStanding()
+    standingCache = { at: Date.now(), value }
     return value
   } catch (err) {
     log.warn('tellen van openstaande bewakingen mislukte', { error: reason(err) })
-    dueCache = { at: Date.now(), value: null }
+    standingCache = { at: Date.now(), value: null }
     return null
   }
 }
@@ -173,12 +180,15 @@ function tickIsFresh(): boolean {
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const path = (req.url ?? '/').split('?')[0]
   if (req.method === 'GET' && path === '/health') {
-    const due = await dueNow()
+    const standing = await standingNow()
     const body = {
-      ok: tickIsFresh() && due !== null,
+      ok: tickIsFresh() && standing !== null,
       lastTickAt: lastTickAt ? lastTickAt.toISOString() : null,
       checkedTotal,
-      dueNow: due,
+      dueNow: standing ? standing.due : null,
+      // Bewakingen die nu op een storing staan. Boven nul betekent dat het
+      // ophalen ergens misgaat, en daar staat een melding bij.
+      failing: standing ? standing.failing : null,
     }
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify(body))

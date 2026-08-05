@@ -11,6 +11,8 @@ import { RequirementCard } from './RequirementCard'
 export type GoalDetailProps = {
   goal: PlanGoal
   aiEnabled: boolean
+  /** The household, handed to every card for the order and the colours of the pills. */
+  people: { id: string; name: string; color: string }[]
   onEditGoal: () => void
   onAddRequirement: () => void
   onEditRequirement: (requirement: PlanRequirement) => void
@@ -23,6 +25,7 @@ export type GoalDetailProps = {
 export function GoalDetail({
   goal,
   aiEnabled,
+  people,
   onEditGoal,
   onAddRequirement,
   onEditRequirement,
@@ -101,6 +104,7 @@ export function GoalDetail({
               requirement={r}
               index={i}
               aiEnabled={aiEnabled}
+              people={people}
               onEdit={() => onEditRequirement(r)}
               onLink={() => onLinkCourse(r)}
               onEditEnrollment={(e) => onEditEnrollment(e, r)}

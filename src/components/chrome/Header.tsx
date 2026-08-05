@@ -6,6 +6,7 @@ import { motion } from 'motion/react'
 
 const TABS = [
   { href: '/', label: 'Cockpit' },
+  { href: '/cursussen', label: 'Cursussen' },
   { href: '/bronnen', label: 'Bronnen' },
   { href: '/instellingen', label: 'Instellingen' },
 ] as const

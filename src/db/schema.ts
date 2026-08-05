@@ -175,12 +175,43 @@ export const requirements = pgTable(
       .references(() => goals.id, { onDelete: 'cascade' }),
     title: text('title').notNull(),
     description: text('description'),
-    status: requirementStatus('status').notNull().default('none'),
     sort: integer('sort').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index('requirements_goal_idx').on(t.goalId, t.sort)],
+)
+
+/**
+ * How far one person is with one requirement. Two people who both need the same
+ * skill each track it separately, so "gedekt" never hides someone who still has
+ * to learn it.
+ *
+ * A row with person_id NULL is the requirement's own state while nobody is
+ * assigned to it yet.
+ */
+export const requirementAssignments = pgTable(
+  'requirement_assignments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    requirementId: uuid('requirement_id')
+      .notNull()
+      .references(() => requirements.id, { onDelete: 'cascade' }),
+    personId: uuid('person_id').references(() => people.id, { onDelete: 'cascade' }),
+    status: requirementStatus('status').notNull().default('none'),
+    note: text('note'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('assignments_requirement_idx').on(t.requirementId),
+    uniqueIndex('assignments_person_key')
+      .on(t.requirementId, t.personId)
+      .where(sql`${t.personId} is not null`),
+    uniqueIndex('assignments_unassigned_key')
+      .on(t.requirementId)
+      .where(sql`${t.personId} is null`),
+  ],
 )
 
 export const courses = pgTable(
@@ -271,6 +302,8 @@ export const monitorSnapshots = pgTable(
       .references(() => monitors.id, { onDelete: 'cascade' }),
     checkedAt: timestamp('checked_at', { withTimezone: true }).notNull().defaultNow(),
     httpStatus: integer('http_status'),
+    /** How the fields below were read: 'ai' or 'heuristiek'. */
+    method: text('method'),
     priceCents: integer('price_cents'),
     priceNote: text('price_note'),
     startsOn: date('starts_on'),
@@ -297,12 +330,34 @@ export const alerts = pgTable(
     kind: text('kind').notNull(),
     title: text('title').notNull(),
     body: text('body'),
+    /**
+     * Why the app believes this. Holds the URL it read, how it read it, the
+     * before and after values, the HTTP status and a short page fragment, so a
+     * claim can be checked instead of taken on faith.
+     */
+    evidence: jsonb('evidence').$type<AlertEvidence | null>(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     readAt: timestamp('read_at', { withTimezone: true }),
     emailedAt: timestamp('emailed_at', { withTimezone: true }),
   },
   (t) => [index('alerts_household_idx').on(t.householdId, t.createdAt)],
 )
+
+export type AlertEvidence = {
+  /** The page the claim came from. */
+  url?: string | null
+  /** 'ai' or 'heuristiek', so a bad read can be traced to the reader. */
+  method?: string | null
+  httpStatus?: number | null
+  checkedAt?: string | null
+  /** Field by field, what it was and what it became. */
+  changes?: { field: string; before: string | null; after: string | null }[]
+  /** The piece of the page the value was taken from. */
+  snippet?: string | null
+  /** Set when the check itself failed. */
+  error?: string | null
+  failureCount?: number | null
+}
 
 /* -------------------------------------------------------------------- ai -- */
 
@@ -356,6 +411,7 @@ export const peopleRelations = relations(people, ({ one, many }) => ({
   household: one(households, { fields: [people.householdId], references: [households.id] }),
   user: one(users, { fields: [people.userId], references: [users.id] }),
   enrollments: many(enrollments),
+  assignments: many(requirementAssignments),
 }))
 
 export const goalsRelations = relations(goals, ({ one, many }) => ({
@@ -366,6 +422,15 @@ export const goalsRelations = relations(goals, ({ one, many }) => ({
 export const requirementsRelations = relations(requirements, ({ one, many }) => ({
   goal: one(goals, { fields: [requirements.goalId], references: [goals.id] }),
   enrollments: many(enrollments),
+  assignments: many(requirementAssignments),
+}))
+
+export const requirementAssignmentsRelations = relations(requirementAssignments, ({ one }) => ({
+  requirement: one(requirements, {
+    fields: [requirementAssignments.requirementId],
+    references: [requirements.id],
+  }),
+  person: one(people, { fields: [requirementAssignments.personId], references: [people.id] }),
 }))
 
 export const coursesRelations = relations(courses, ({ one, many }) => ({
@@ -406,6 +471,7 @@ export type Invite = typeof invites.$inferSelect
 export type Person = typeof people.$inferSelect
 export type Goal = typeof goals.$inferSelect
 export type Requirement = typeof requirements.$inferSelect
+export type RequirementAssignment = typeof requirementAssignments.$inferSelect
 export type Course = typeof courses.$inferSelect
 export type Enrollment = typeof enrollments.$inferSelect
 export type Monitor = typeof monitors.$inferSelect

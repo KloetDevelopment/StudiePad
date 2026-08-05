@@ -1,13 +1,21 @@
 'use server'
 
 import { revalidatePath } from 'next/cache'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { db } from '@/db'
-import { courses, enrollments, goals, monitors, requirements } from '@/db/schema'
+import {
+  courses,
+  enrollments,
+  goals,
+  monitors,
+  requirementAssignments,
+  requirements,
+} from '@/db/schema'
 import { requireViewer } from '@/lib/auth'
 import { aiIsConfigured, searchCourses, suggestStrategy } from '@/lib/ai'
+import { weakestStatus } from '@/lib/queries'
 import type { ActionResult } from './plan'
 
 const fail = (error: string) => ({ ok: false as const, error })
@@ -166,11 +174,19 @@ export async function adoptCourse(input: unknown): Promise<ActionResult<{ course
           personId: data.personId,
           state: 'option',
         })
+        // A found course is a candidate, so only somebody with nothing planned
+        // moves. Whoever is further along keeps where they are.
         await tx
-          .update(requirements)
+          .update(requirementAssignments)
           .set({ status: 'option', updatedAt: new Date() })
           .where(
-            and(eq(requirements.id, data.requirementId), eq(requirements.status, 'none')),
+            and(
+              eq(requirementAssignments.requirementId, data.requirementId),
+              data.personId
+                ? eq(requirementAssignments.personId, data.personId)
+                : sql`${requirementAssignments.personId} is null`,
+              eq(requirementAssignments.status, 'none'),
+            ),
           )
       }
 
@@ -207,7 +223,7 @@ export async function askStrategy(goalId: string): Promise<ActionResult<Strategy
 
     const goal = await db.query.goals.findFirst({
       where: and(eq(goals.id, goalId), eq(goals.householdId, household.id)),
-      with: { requirements: true },
+      with: { requirements: { with: { assignments: true } } },
     })
     if (!goal) return fail('Dat doel bestaat niet.')
 
@@ -222,7 +238,8 @@ export async function askStrategy(goalId: string): Promise<ActionResult<Strategy
       existingRequirements: goal.requirements.map((r) => ({
         title: r.title,
         description: r.description,
-        status: r.status,
+        // The weakest link, so the model knows what is genuinely still open.
+        status: weakestStatus(r.assignments),
       })),
       peopleCount: people.length,
       ctx: { householdId: household.id, userId: user.id, goalId },

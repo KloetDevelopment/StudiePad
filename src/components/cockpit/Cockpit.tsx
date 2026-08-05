@@ -39,15 +39,20 @@ export type CockpitProps = {
   viewerPersonId: string | null
 }
 
+/**
+ * Dialogs hold ids, never snapshots. An inline status change refreshes the page
+ * data underneath an open modal, and a snapshot would write the stale version
+ * back on save.
+ */
 type Dialog =
   | { kind: 'none' }
-  | { kind: 'goal'; goal: PlanGoal | null }
-  | { kind: 'requirement'; requirement: PlanRequirement | null; goalId: string }
-  | { kind: 'course'; requirement: PlanRequirement | null }
-  | { kind: 'link'; requirement: PlanRequirement }
-  | { kind: 'enrollment'; enrollment: PlanEnrollment; requirementTitle: string }
-  | { kind: 'search'; requirement: PlanRequirement | null }
-  | { kind: 'strategy'; goal: PlanGoal }
+  | { kind: 'goal'; goalId: string | null }
+  | { kind: 'requirement'; requirementId: string | null; goalId: string }
+  | { kind: 'course'; requirementId: string | null }
+  | { kind: 'link'; requirementId: string }
+  | { kind: 'enrollment'; enrollmentId: string }
+  | { kind: 'search'; requirementId: string | null }
+  | { kind: 'strategy'; goalId: string }
 
 export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: CockpitProps) {
   const initial = useMemo(() => {
@@ -66,33 +71,52 @@ export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: Co
     [plan.goals],
   )
 
+  // Flat lookups, rebuilt whenever the server hands over fresh data.
+  const index = useMemo(() => {
+    const requirements = new Map<string, { requirement: PlanRequirement; goal: PlanGoal }>()
+    const enrollments = new Map<
+      string,
+      { enrollment: PlanEnrollment; requirement: PlanRequirement }
+    >()
+    for (const goal of plan.goals) {
+      for (const requirement of goal.requirements) {
+        requirements.set(requirement.id, { requirement, goal })
+        for (const enrollment of requirement.enrollments) {
+          enrollments.set(enrollment.id, { enrollment, requirement })
+        }
+      }
+    }
+    return { requirements, enrollments }
+  }, [plan.goals])
+
+  const requirementOf = (id: string | null) =>
+    id ? (index.requirements.get(id)?.requirement ?? null) : null
+
   const handleTimelineItem = useCallback(
     (itemId: string) => {
-      if (itemId.startsWith('gap-')) {
-        const reqId = itemId.slice(4)
-        for (const g of plan.goals) {
-          const r = g.requirements.find((x) => x.id === reqId)
-          if (r) {
-            setSelectedId(g.id)
-            setDialog(aiEnabled ? { kind: 'search', requirement: r } : { kind: 'link', requirement: r })
-            return
-          }
-        }
+      // A hole in the plan is encoded as "gap:<requirementId>:<personId>".
+      if (itemId.startsWith('gap:')) {
+        const [, requirementId] = itemId.split(':')
+        const hit = index.requirements.get(requirementId)
+        if (!hit) return
+        setSelectedId(hit.goal.id)
+        setDialog(aiEnabled ? { kind: 'search', requirementId } : { kind: 'link', requirementId })
         return
       }
-      for (const g of plan.goals) {
-        for (const r of g.requirements) {
-          const e = r.enrollments.find((x) => x.id === itemId)
-          if (e) {
-            setSelectedId(g.id)
-            setDialog({ kind: 'enrollment', enrollment: e, requirementTitle: r.title })
-            return
-          }
-        }
-      }
+
+      const hit = index.enrollments.get(itemId)
+      if (!hit) return
+      const goal = plan.goals.find((g) => g.id === hit.requirement.goalId)
+      if (goal) setSelectedId(goal.id)
+      setDialog({ kind: 'enrollment', enrollmentId: itemId })
     },
-    [plan.goals, aiEnabled],
+    [index, plan.goals, aiEnabled],
   )
+
+  const editing = dialog.kind === 'enrollment' ? index.enrollments.get(dialog.enrollmentId) : null
+  const strategyGoal =
+    dialog.kind === 'strategy' ? (plan.goals.find((g) => g.id === dialog.goalId) ?? null) : null
+  const linkRequirement = dialog.kind === 'link' ? requirementOf(dialog.requirementId) : null
 
   return (
     <>
@@ -140,7 +164,7 @@ export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: Co
           goals={plan.goals}
           selectedId={selectedId}
           onSelect={setSelectedId}
-          onAdd={() => setDialog({ kind: 'goal', goal: null })}
+          onAdd={() => setDialog({ kind: 'goal', goalId: null })}
         />
       </div>
 
@@ -151,19 +175,18 @@ export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: Co
               key={selected.id}
               goal={selected}
               aiEnabled={aiEnabled}
-              onEditGoal={() => setDialog({ kind: 'goal', goal: selected })}
+              people={plan.people}
+              onEditGoal={() => setDialog({ kind: 'goal', goalId: selected.id })}
               onAddRequirement={() =>
-                setDialog({ kind: 'requirement', requirement: null, goalId: selected.id })
+                setDialog({ kind: 'requirement', requirementId: null, goalId: selected.id })
               }
               onEditRequirement={(r) =>
-                setDialog({ kind: 'requirement', requirement: r, goalId: selected.id })
+                setDialog({ kind: 'requirement', requirementId: r.id, goalId: selected.id })
               }
-              onLinkCourse={(r) => setDialog({ kind: 'link', requirement: r })}
-              onEditEnrollment={(e, r) =>
-                setDialog({ kind: 'enrollment', enrollment: e, requirementTitle: r.title })
-              }
-              onSearchCourse={(r) => setDialog({ kind: 'search', requirement: r })}
-              onAskStrategy={() => setDialog({ kind: 'strategy', goal: selected })}
+              onLinkCourse={(r) => setDialog({ kind: 'link', requirementId: r.id })}
+              onEditEnrollment={(e) => setDialog({ kind: 'enrollment', enrollmentId: e.id })}
+              onSearchCourse={(r) => setDialog({ kind: 'search', requirementId: r.id })}
+              onAskStrategy={() => setDialog({ kind: 'strategy', goalId: selected.id })}
             />
           )}
         </AnimatePresence>
@@ -184,7 +207,11 @@ export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: Co
       <GoalModal
         open={dialog.kind === 'goal'}
         onOpenChange={(o) => !o && close()}
-        goal={dialog.kind === 'goal' ? dialog.goal : null}
+        goal={
+          dialog.kind === 'goal' && dialog.goalId
+            ? (plan.goals.find((g) => g.id === dialog.goalId) ?? null)
+            : null
+        }
         onSaved={(id) => setSelectedId(id)}
       />
 
@@ -192,9 +219,10 @@ export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: Co
         <RequirementModal
           open
           onOpenChange={(o) => !o && close()}
-          requirement={dialog.requirement}
+          requirement={requirementOf(dialog.requirementId)}
           goalId={dialog.goalId}
           goals={goalOptions}
+          people={plan.people}
         />
       )}
 
@@ -204,36 +232,31 @@ export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: Co
           onOpenChange={(o) => !o && close()}
           course={null}
           link={
-            dialog.requirement
-              ? { requirementId: dialog.requirement.id, personId: viewerPersonId, state: 'planned' }
+            dialog.requirementId
+              ? { requirementId: dialog.requirementId, personId: viewerPersonId, state: 'planned' }
               : null
           }
           people={plan.people}
         />
       )}
 
-      {dialog.kind === 'link' && (
+      {dialog.kind === 'link' && linkRequirement && (
         <LinkCourseModal
           open
           onOpenChange={(o) => !o && close()}
-          requirement={dialog.requirement}
+          requirement={linkRequirement}
           courses={plan.courses}
           people={plan.people}
-          onCreateNew={() =>
-            setDialog({
-              kind: 'course',
-              requirement: dialog.kind === 'link' ? dialog.requirement : null,
-            })
-          }
+          onCreateNew={() => setDialog({ kind: 'course', requirementId: linkRequirement.id })}
         />
       )}
 
-      {dialog.kind === 'enrollment' && (
+      {dialog.kind === 'enrollment' && editing && (
         <EnrollmentModal
           open
           onOpenChange={(o) => !o && close()}
-          enrollment={dialog.enrollment}
-          requirementTitle={dialog.requirementTitle}
+          enrollment={editing.enrollment}
+          requirementTitle={editing.requirement.title}
           people={plan.people}
         />
       )}
@@ -241,14 +264,14 @@ export function Cockpit({ plan, stats, timeline, aiEnabled, viewerPersonId }: Co
       <CourseSearchModal
         open={dialog.kind === 'search'}
         onOpenChange={(o) => !o && close()}
-        requirement={dialog.kind === 'search' ? dialog.requirement : null}
+        requirement={dialog.kind === 'search' ? requirementOf(dialog.requirementId) : null}
         goalTitle={selected?.title ?? ''}
         people={plan.people}
         defaultPersonId={viewerPersonId}
       />
 
-      {dialog.kind === 'strategy' && (
-        <StrategyModal open onOpenChange={(o) => !o && close()} goal={dialog.goal} />
+      {dialog.kind === 'strategy' && strategyGoal && (
+        <StrategyModal open onOpenChange={(o) => !o && close()} goal={strategyGoal} />
       )}
     </>
   )

@@ -10,8 +10,10 @@ import {
   goals,
   monitors,
   people,
+  requirementAssignments,
   requirements,
   users,
+  type AlertEvidence,
   type Availability,
   type EnrollmentState,
   type GoalStatus,
@@ -47,14 +49,51 @@ export type PlanEnrollment = {
   }
 }
 
+/** One person's own progress on one requirement. personId null means nobody is on it yet. */
+export type RequirementAssignee = {
+  id: string
+  personId: string | null
+  personName: string | null
+  personColor: string | null
+  status: RequirementStatus
+  note: string | null
+}
+
 export type PlanRequirement = {
   id: string
   goalId: string
   title: string
   description: string | null
-  status: RequirementStatus
   sort: number
+  assignees: RequirementAssignee[]
+  /**
+   * The weakest link across everyone on this requirement. A skill two people
+   * need is only really covered once both of them have it.
+   */
+  status: RequirementStatus
   enrollments: PlanEnrollment[]
+}
+
+/** Weakest first, so the aggregate below is a plain minimum. */
+const STATUS_RANK: Record<RequirementStatus, number> = {
+  none: 0,
+  risk: 1,
+  option: 2,
+  planned: 3,
+  self: 4,
+  covered: 5,
+}
+
+export function weakestStatus(assignees: { status: RequirementStatus }[]): RequirementStatus {
+  if (assignees.length === 0) return 'none'
+  return assignees.reduce<RequirementStatus>(
+    (worst, a) => (STATUS_RANK[a.status] < STATUS_RANK[worst] ? a.status : worst),
+    'covered',
+  )
+}
+
+export function statusRank(status: RequirementStatus): number {
+  return STATUS_RANK[status]
 }
 
 export type PlanGoal = {
@@ -109,6 +148,7 @@ export async function getPlan(householdId: string): Promise<Plan> {
         requirements: {
           orderBy: [asc(requirements.sort), asc(requirements.createdAt)],
           with: {
+            assignments: { with: { person: true } },
             enrollments: {
               orderBy: [asc(enrollments.createdAt)],
               with: { course: true, person: true },
@@ -137,37 +177,56 @@ export async function getPlan(householdId: string): Promise<Plan> {
   const monitored = new Set(courseRows.filter((r) => r.monitorId).map((r) => r.course.id))
 
   const mapped: PlanGoal[] = goalRows.map((g) => {
-    const reqs: PlanRequirement[] = g.requirements.map((r) => ({
-      id: r.id,
-      goalId: r.goalId,
-      title: r.title,
-      description: r.description,
-      status: r.status,
-      sort: r.sort,
-      enrollments: r.enrollments.map((e) => ({
-        id: e.id,
-        state: e.state,
-        note: e.note,
-        personId: e.personId,
-        personName: e.person?.name ?? null,
-        personColor: e.person?.color ?? null,
-        course: {
-          id: e.course.id,
-          title: e.course.title,
-          provider: e.course.provider,
-          url: e.course.url,
-          location: e.course.location,
-          priceCents: e.course.priceCents,
-          priceNote: e.course.priceNote,
-          startsOn: e.course.startsOn,
-          dateNote: e.course.dateNote,
-          durationDays: e.course.durationDays,
-          availability: e.course.availability,
-          summary: e.course.summary,
-          monitored: monitored.has(e.course.id),
-        },
-      })),
-    }))
+    const reqs: PlanRequirement[] = g.requirements.map((r) => {
+      const assignees: RequirementAssignee[] = r.assignments
+        .map((a) => ({
+          id: a.id,
+          personId: a.personId,
+          personName: a.person?.name ?? null,
+          personColor: a.person?.color ?? null,
+          status: a.status,
+          note: a.note,
+        }))
+        // Real people first, in the household's own order, then the unassigned row.
+        .sort((a, b) => {
+          if (!a.personId) return 1
+          if (!b.personId) return -1
+          return (a.personName ?? '').localeCompare(b.personName ?? '', 'nl')
+        })
+
+      return {
+        id: r.id,
+        goalId: r.goalId,
+        title: r.title,
+        description: r.description,
+        assignees,
+        status: weakestStatus(assignees),
+        sort: r.sort,
+        enrollments: r.enrollments.map((e) => ({
+          id: e.id,
+          state: e.state,
+          note: e.note,
+          personId: e.personId,
+          personName: e.person?.name ?? null,
+          personColor: e.person?.color ?? null,
+          course: {
+            id: e.course.id,
+            title: e.course.title,
+            provider: e.course.provider,
+            url: e.course.url,
+            location: e.course.location,
+            priceCents: e.course.priceCents,
+            priceNote: e.course.priceNote,
+            startsOn: e.course.startsOn,
+            dateNote: e.course.dateNote,
+            durationDays: e.course.durationDays,
+            availability: e.course.availability,
+            summary: e.course.summary,
+            monitored: monitored.has(e.course.id),
+          },
+        })),
+      }
+    })
 
     // Each course counts once per goal, so two requirements sharing a course do
     // not double the bill.
@@ -422,16 +481,26 @@ export function buildTimeline(plan: Plan, now = new Date()): TimelineData {
             kind: enrollmentKind(e.state, e.course.availability),
           })
         }
-      } else if (r.status === 'none') {
-        // A hole in the plan is a thing you should see, so it gets an orb too.
+      }
+
+      // A hole in the plan is a thing you should see, so it gets an orb too, and
+      // one per person, because two people can be at different points on the
+      // same skill.
+      const open = r.assignees.filter(
+        (a) => a.status === 'none' && !r.enrollments.some((e) => e.personId === a.personId),
+      )
+      for (const [i, a] of open.entries()) {
         items.push({
-          id: `gap-${r.id}`,
+          // Colons, because a uuid is full of hyphens and this has to split back.
+          id: `gap:${r.id}:${a.personId ?? 'niemand'}`,
           goalId: g.id,
-          title: r.title,
-          month: goalDate ? Math.max(0, monthsBetween(origin, goalDate) - 2) : span * 0.6,
+          title: a.personName ? `${r.title} (${a.personName})` : r.title,
+          month: goalDate
+            ? Math.max(0, monthsBetween(origin, goalDate) - 2 + i * 0.5)
+            : span * 0.6 + i * 0.5,
           duration: 0.9,
-          personName: null,
-          personColor: null,
+          personName: a.personName,
+          personColor: a.personColor,
           dateLabel: 'niets gepland',
           priceLabel: 'onbekend',
           kind: 'missing',
@@ -545,6 +614,8 @@ export type AlertRow = {
   kind: string
   title: string
   body: string | null
+  /** How the app knows this, so the claim can be checked instead of believed. */
+  evidence: AlertEvidence | null
   createdAt: Date
   readAt: Date | null
   courseId: string | null
@@ -571,6 +642,7 @@ export async function getAlerts(householdId: string, limit = 30): Promise<AlertR
     kind: alert.kind,
     title: alert.title,
     body: alert.body,
+    evidence: alert.evidence ?? null,
     createdAt: alert.createdAt,
     readAt: alert.readAt,
     courseId: alert.courseId,
@@ -602,12 +674,17 @@ export async function getSourceStats(householdId: string): Promise<SourceStats> 
       .where(raw`${alerts.householdId} = ${householdId} and ${alerts.readAt} is null`),
   ])
 
+  // One count per requirement, however many people are still stuck on it.
   const [uncovered] = await db
-    .select({ n: raw<number>`count(*)::int` })
+    .select({ n: raw<number>`count(distinct ${requirements.id})::int` })
     .from(requirements)
     .innerJoin(goals, eq(goals.id, requirements.goalId))
+    .innerJoin(
+      requirementAssignments,
+      eq(requirementAssignments.requirementId, requirements.id),
+    )
     .where(
-      raw`${goals.householdId} = ${householdId} and ${requirements.status} = 'none'`,
+      raw`${goals.householdId} = ${householdId} and ${requirementAssignments.status} = 'none'`,
     )
 
   return {

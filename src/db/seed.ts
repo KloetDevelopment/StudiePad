@@ -28,8 +28,10 @@ import {
   monitorSnapshots,
   monitors,
   people,
+  requirementAssignments,
   requirements,
   users,
+  type AlertEvidence,
   type Availability,
   type EnrollmentState,
   type GoalStatus,
@@ -81,10 +83,21 @@ function plusMinutes(from: Date, minutes: number): Date {
 
 type PersonKey = 'owner' | 'partner'
 
+/**
+ * Een eis heeft geen eigen status meer. Per persoon staat er een regel, en de
+ * eis is pas gedekt als de zwakste regel dat is. `person: null` is de regel die
+ * er staat zolang er niemand op de eis zit.
+ */
+type AssigneeSeed = {
+  person: PersonKey | null
+  status: RequirementStatus
+  note?: string
+}
+
 type RequirementSeed = {
   title: string
   description: string
-  status: RequirementStatus
+  assignees: AssigneeSeed[]
 }
 
 type GoalSeed = {
@@ -119,6 +132,11 @@ type EnrollmentSeed = {
 type MonitorSeed = {
   course: string
   status: MonitorState
+  /** Wanneer de laatste controle liep. De meldingen hangen aan dezelfde tijd. */
+  checkedAt: Date
+  /** Aantal mislukte controles op rij. Nul betekent: alles gaat goed. */
+  failureCount?: number
+  lastError?: string
 }
 
 type AlertSeed = {
@@ -128,6 +146,8 @@ type AlertSeed = {
   body: string
   course: string
   createdAt: Date
+  /** Waar de melding vandaan komt, zodat de bewering na te lopen is. */
+  evidence: AlertEvidence
 }
 
 const goalSeeds: GoalSeed[] = [
@@ -141,17 +161,32 @@ const goalSeeds: GoalSeed[] = [
       {
         title: 'Fundering uitzetten en storten',
         description: 'Bouwraam, peilmaat en een vlakke vloer van 12 m2.',
-        status: 'planned',
+        assignees: [{ person: 'owner', status: 'planned', note: 'Cursus is geboekt.' }],
       },
       {
+        // Twee mensen op dezelfde eis, met een verschillende stand. Dit is het
+        // geval waar de oude ene status van de eis overheen keek.
         title: 'Recht en waterpas metselen',
         description: 'Halfsteens verband, 1,2 m hoog, met een strek boven de doorgang.',
-        status: 'risk',
+        assignees: [
+          {
+            person: 'partner',
+            status: 'risk',
+            note: 'Staat op de wachtlijst, er is nog geen datum.',
+          },
+          {
+            person: 'owner',
+            status: 'none',
+            note: 'Metselt mee aan de muur, maar heeft zelf nog geen cursus.',
+          },
+        ],
       },
       {
         title: 'Afwatering en grondwerk',
         description: 'Drainage langs de muur en aansluiten op de put.',
-        status: 'self',
+        assignees: [
+          { person: 'owner', status: 'self', note: 'Zelf doen, hier is geen cursus voor nodig.' },
+        ],
       },
     ],
   },
@@ -163,34 +198,49 @@ const goalSeeds: GoalSeed[] = [
     isPrimary: true,
     requirements: [
       {
+        // De een is klaar, de ander niet. De eis staat dus op risico, niet op
+        // gedekt.
         title: 'Houtskeletwanden zetten',
         description: 'Stijl- en regelwerk, schoren en beplating voor 18 m2 wand.',
-        status: 'covered',
+        assignees: [
+          { person: 'owner', status: 'covered', note: 'Cursus houtskeletbouw afgerond.' },
+          {
+            person: 'partner',
+            status: 'risk',
+            note: 'Leert het tijdens de klus, geen eigen cursus.',
+          },
+        ],
       },
       {
         title: 'Overspanning en balklaag',
         description: 'Veranda-achtige constructie met een overspanning van 4,2 m.',
-        status: 'planned',
+        assignees: [{ person: 'owner', status: 'planned' }],
       },
       {
         title: 'Spouwmuur met kozijnsparing',
         description: 'Buitenblad metselen rond een kozijn van 2,4 m breed.',
-        status: 'planned',
+        assignees: [
+          { person: 'partner', status: 'planned', note: 'De datum van de cursus is nog niet bekend.' },
+        ],
       },
       {
         title: 'Plat dak waterdicht maken',
         description: 'Afschot, dakbeschot en bitumen inclusief opstanden.',
-        status: 'planned',
+        assignees: [{ person: 'owner', status: 'planned' }],
       },
       {
         title: 'Kozijnen maken en sluitbaar afhangen',
         description: 'Twee draaikiepramen en een buitendeur, zelf gemaakt.',
-        status: 'option',
+        assignees: [
+          { person: 'partner', status: 'option', note: 'Nog geen besluit, kozijnen kopen kan ook.' },
+        ],
       },
       {
         title: 'Isolatie en elektra aanleggen',
         description: 'Rc 4,5 in wand en dak, plus vier groepen naar de meterkast.',
-        status: 'none',
+        assignees: [
+          { person: null, status: 'none', note: 'Er zit nog niemand op, en er is nog geen cursus gevonden.' },
+        ],
       },
     ],
   },
@@ -204,12 +254,12 @@ const goalSeeds: GoalSeed[] = [
       {
         title: 'Kastenwand op maat maken',
         description: 'Plaatmateriaal zagen, verstek en scharnieren stellen.',
-        status: 'planned',
+        assignees: [{ person: 'partner', status: 'planned' }],
       },
       {
         title: 'Fabrieksmatig spuitwerk',
         description: 'Egaal spuiten in twee lagen, zonder loopneuzen.',
-        status: 'none',
+        assignees: [{ person: null, status: 'none' }],
       },
     ],
   },
@@ -221,14 +271,18 @@ const goalSeeds: GoalSeed[] = [
     isPrimary: false,
     requirements: [
       {
+        // Derde eis met twee verschillende standen: een optie tegenover niets.
         title: 'Dakkapel plaatsen',
         description: 'Sparing zagen, prefab plaatsen en waterdicht aansluiten.',
-        status: 'option',
+        assignees: [
+          { person: 'owner', status: 'option', note: 'Cursus staat als optie, datum onbekend.' },
+          { person: 'partner', status: 'none', note: 'Helpt mee met plaatsen, nog niets geregeld.' },
+        ],
       },
       {
         title: 'Dak isoleren en dampdicht afwerken',
         description: 'Rc 6,0 tussen de sporen, folie en beplating.',
-        status: 'none',
+        assignees: [{ person: null, status: 'none' }],
       },
     ],
   },
@@ -405,39 +459,104 @@ const enrollmentSeeds: EnrollmentSeed[] = [
   },
 ]
 
+const INTERVAL_MINUTES = 360
+/** Gelijk aan MAX_BACKOFF_MINUTES in de worker. */
+const MAX_BACKOFF_MINUTES = 24 * 60
+
+/**
+ * De drie controles die iets opleverden. De melding krijgt hetzelfde tijdstip
+ * als de controle, zodat het bewijs bij de melding klopt.
+ */
+const WAITLIST_CHECK_AT = minutesAgo(3 * 60)
+const FAILED_CHECK_AT = minutesAgo(330)
+const PRICE_CHECK_AT = minutesAgo(7 * 24 * 60)
+
+/**
+ * Letterlijk de tekst die fetchPage bij een 404 teruggeeft. De worker schrijft
+ * die op twee plaatsen weg, dus hier staat in de bewaking en in de melding
+ * precies hetzelfde.
+ */
+const FAILED_CHECK_ERROR = 'de pagina gaf status 404'
+
 const monitorSeeds: MonitorSeed[] = [
-  { course: 'fundering', status: 'ok' },
-  { course: 'metselen', status: 'alert' },
-  { course: 'houtskeletbouw', status: 'ok' },
-  { course: 'bouwenMetHout', status: 'attention' },
-  { course: 'spouwmuur', status: 'waiting' },
-  { course: 'platDak', status: 'ok' },
+  { course: 'fundering', status: 'ok', checkedAt: minutesAgo(120) },
+  { course: 'metselen', status: 'alert', checkedAt: WAITLIST_CHECK_AT },
+  { course: 'houtskeletbouw', status: 'ok', checkedAt: minutesAgo(210) },
+  { course: 'bouwenMetHout', status: 'attention', checkedAt: minutesAgo(240) },
+  { course: 'spouwmuur', status: 'waiting', checkedAt: minutesAgo(270) },
+  { course: 'platDak', status: 'ok', checkedAt: minutesAgo(300) },
+  {
+    course: 'kasten',
+    status: 'error',
+    checkedAt: FAILED_CHECK_AT,
+    failureCount: 3,
+    lastError: FAILED_CHECK_ERROR,
+  },
 ]
 
+/**
+ * Alleen dingen die een bewaker echt van een pagina kan aflezen: een prijs die
+ * verandert, een inschrijfknop die verdwijnt, en een controle die faalt.
+ */
 const alertSeeds: AlertSeed[] = [
   {
     severity: 'alert',
     kind: 'sold_out',
-    title: 'Metselen in december zit vol',
-    body: 'Partner staat op de wachtlijst, positie 2.',
+    title: 'Metselen zit vol, inschrijven kan niet meer',
+    body: 'De inschrijfknop is weg. Op de pagina staat nu een wachtlijstformulier.',
     course: 'metselen',
-    createdAt: minutesAgo(3 * 60),
+    createdAt: WAITLIST_CHECK_AT,
+    evidence: {
+      url: courseSeedByKey('metselen').url,
+      method: 'heuristiek',
+      httpStatus: 200,
+      checkedAt: WAITLIST_CHECK_AT.toISOString(),
+      changes: [
+        { field: 'beschikbaarheid', before: 'Bijna vol', after: 'Wachtlijst' },
+        { field: 'vrije plaatsen', before: '2', after: '0' },
+      ],
+      snippet:
+        'Deze cursus is volgeboekt. Laat je gegevens achter voor de wachtlijst, wij nemen contact op zodra er een plaats vrijkomt.',
+    },
   },
   {
-    severity: 'attention',
-    kind: 'seats_low',
-    title: 'Nog twee plekken voor Bouwen met Hout',
-    body: 'De cursus in januari loopt vol.',
-    course: 'bouwenMetHout',
-    createdAt: minutesAgo(24 * 60),
+    // Drie mislukte controles op rij: dat is precies de grens waarop de worker
+    // van scrape_failed naar page_gone gaat, dus dit alarm hoort hierbij.
+    severity: 'alert',
+    kind: 'page_gone',
+    title: 'Pagina van Kasten op Maat Maken is niet te lezen',
+    body: 'Drie controles op rij een 404. Mogelijk is de pagina verplaatst, de link is het nakijken waard.',
+    course: 'kasten',
+    createdAt: FAILED_CHECK_AT,
+    evidence: {
+      url: courseSeedByKey('kasten').url,
+      // De pagina is nooit gelezen, dus er is ook geen lezer om te noemen.
+      method: null,
+      httpStatus: 404,
+      checkedAt: FAILED_CHECK_AT.toISOString(),
+      // Er viel niets te vergelijken, dus er is ook niets veranderd.
+      changes: [],
+      snippet: null,
+      error: FAILED_CHECK_ERROR,
+      failureCount: 3,
+    },
   },
   {
     severity: 'info',
     kind: 'price_changed',
-    title: 'Prijs gewijzigd voor Hellend Dak en Plat Dak',
-    body: 'Van € 395 naar € 420.',
+    title: 'Prijs van Hellend Dak en Plat Dak omhoog',
+    body: 'Op de cursuspagina staat nu € 420, dat was € 395.',
     course: 'platDak',
-    createdAt: minutesAgo(7 * 24 * 60),
+    createdAt: PRICE_CHECK_AT,
+    evidence: {
+      url: courseSeedByKey('platDak').url,
+      method: 'heuristiek',
+      httpStatus: 200,
+      checkedAt: PRICE_CHECK_AT.toISOString(),
+      // Zelfde vorm als money() in design.ts, want die schrijft deze regel.
+      changes: [{ field: 'prijs', before: '€ 395', after: '€ 420' }],
+      snippet: 'Prijs: € 420,00 per persoon, inclusief materiaal, koffie en lunch.',
+    },
   },
 ]
 
@@ -478,6 +597,7 @@ type Counts = {
   people: number
   goals: number
   requirements: number
+  assignments: number
   courses: number
   enrollments: number
   monitors: number
@@ -562,7 +682,6 @@ async function build(existingHouseholdId: string | null): Promise<Counts> {
         goalId: must(goalIdByTitle, goal.title, 'doel'),
         title: requirement.title,
         description: requirement.description,
-        status: requirement.status,
         sort: index,
       })),
     )
@@ -575,6 +694,28 @@ async function build(existingHouseholdId: string | null): Promise<Counts> {
     const requirementIdByTitle = new Map(
       insertedRequirements.map((requirement) => [requirement.title, requirement.id]),
     )
+
+    /* de stand per persoon, want de eis heeft er zelf geen meer */
+    const insertedAssignments = await tx
+      .insert(requirementAssignments)
+      .values(
+        goalSeeds.flatMap((goal) =>
+          goal.requirements.flatMap((requirement) => {
+            // Een eis zonder regels heeft ook geen stand meer. Beter hier
+            // stuklopen dan een eis wegschrijven waar niemand iets van weet.
+            if (requirement.assignees.length === 0) {
+              throw new Error(`Seed: vereiste "${requirement.title}" heeft geen enkele regel.`)
+            }
+            return requirement.assignees.map((assignee) => ({
+              requirementId: must(requirementIdByTitle, requirement.title, 'vereiste'),
+              personId: assignee.person ? personIds[assignee.person] : null,
+              status: assignee.status,
+              note: assignee.note ?? null,
+            }))
+          }),
+        ),
+      )
+      .returning({ id: requirementAssignments.id })
 
     /* cursussen */
     const insertedCourses = await tx
@@ -619,57 +760,76 @@ async function build(existingHouseholdId: string | null): Promise<Counts> {
     const insertedMonitors = await tx
       .insert(monitors)
       .values(
-        monitorSeeds.map((monitor, index) => {
+        monitorSeeds.map((monitor) => {
           const course = courseSeedByKey(monitor.course)
-          const lastCheckedAt = minutesAgo(120 + index * 30)
+          const failures = monitor.failureCount ?? 0
+          // Na een storing wacht de bewaker langer, precies zoals de worker het
+          // rekent: het interval verdubbelt per mislukte poging, met een dag als
+          // bovengrens.
+          const wait =
+            failures > 0
+              ? Math.min(INTERVAL_MINUTES * 2 ** failures, MAX_BACKOFF_MINUTES)
+              : INTERVAL_MINUTES
+
           return {
             householdId: household.id,
             courseId: must(courseIdByKey, monitor.course, 'cursus'),
             url: course.url,
-            intervalMinutes: 360,
+            intervalMinutes: INTERVAL_MINUTES,
             enabled: true,
             status: monitor.status,
-            lastCheckedAt,
-            nextCheckAt: plusMinutes(lastCheckedAt, 360),
-            failureCount: 0,
+            lastCheckedAt: monitor.checkedAt,
+            nextCheckAt: plusMinutes(monitor.checkedAt, wait),
+            failureCount: failures,
+            lastError: monitor.lastError ?? null,
             contentHash: contentHashOf(course),
           }
         }),
       )
-      .returning({ id: monitors.id, courseId: monitors.courseId, lastCheckedAt: monitors.lastCheckedAt })
+      .returning({ id: monitors.id, courseId: monitors.courseId })
 
     const monitorIdByCourseId = new Map(
       insertedMonitors.map((monitor) => [monitor.courseId, monitor.id]),
     )
 
-    /* een meting per bewaking, zodat de historie niet leeg is */
+    /*
+     * Een meting per bewaking, zodat de historie niet leeg is. Alleen gelukte
+     * controles staan hier: de worker schrijft bij een mislukking geen meting
+     * weg, en zou een lege regel later als vorige stand lezen.
+     */
+    const snapshotRows: (typeof monitorSnapshots.$inferInsert)[] = monitorSeeds.map((seed) => {
+      const course = courseSeedByKey(seed.course)
+      const failures = seed.failureCount ?? 0
+      // Faalt een bewaking op dit moment, dan is de laatste goede meting van
+      // voor de storing.
+      const checkedAt =
+        failures > 0 ? plusMinutes(seed.checkedAt, -failures * INTERVAL_MINUTES) : seed.checkedAt
+
+      return {
+        monitorId: must(monitorIdByCourseId, must(courseIdByKey, seed.course, 'cursus'), 'bewaking'),
+        checkedAt,
+        httpStatus: 200,
+        method: 'heuristiek',
+        priceCents: course.priceCents,
+        priceNote: course.priceNote,
+        startsOn: course.startsOn,
+        dateNote: course.dateNote,
+        availability: course.availability,
+        seatsLeft: course.seatsLeft,
+        contentHash: contentHashOf(course),
+        raw: {
+          source: 'seed',
+          title: course.title,
+          provider: PROVIDER,
+          location: LOCATION,
+          url: course.url,
+        },
+      }
+    })
+
     const insertedSnapshots = await tx
       .insert(monitorSnapshots)
-      .values(
-        insertedMonitors.map((monitor, index) => {
-          const seed = monitorSeeds[index]
-          const course = courseSeedByKey(seed.course)
-          return {
-            monitorId: monitor.id,
-            checkedAt: monitor.lastCheckedAt ?? minutesAgo(120),
-            httpStatus: 200,
-            priceCents: course.priceCents,
-            priceNote: course.priceNote,
-            startsOn: course.startsOn,
-            dateNote: course.dateNote,
-            availability: course.availability,
-            seatsLeft: course.seatsLeft,
-            contentHash: contentHashOf(course),
-            raw: {
-              source: 'seed',
-              title: course.title,
-              provider: PROVIDER,
-              location: LOCATION,
-              url: course.url,
-            },
-          }
-        }),
-      )
+      .values(snapshotRows)
       .returning({ id: monitorSnapshots.id })
 
     /* meldingen: ongelezen, maar al gemaild zodat de worker niets naloopt */
@@ -686,6 +846,7 @@ async function build(existingHouseholdId: string | null): Promise<Counts> {
             kind: alert.kind,
             title: alert.title,
             body: alert.body,
+            evidence: alert.evidence,
             createdAt: alert.createdAt,
             readAt: null,
             emailedAt: plusMinutes(alert.createdAt, 5),
@@ -700,6 +861,7 @@ async function build(existingHouseholdId: string | null): Promise<Counts> {
       people: 2,
       goals: insertedGoals.length,
       requirements: insertedRequirements.length,
+      assignments: insertedAssignments.length,
       courses: insertedCourses.length,
       enrollments: insertedEnrollments.length,
       monitors: insertedMonitors.length,
@@ -718,6 +880,7 @@ function report(counts: Counts): void {
     ['personen', counts.people],
     ['doelen', counts.goals],
     ['vereisten', counts.requirements],
+    ['toewijzingen', counts.assignments],
     ['cursussen', counts.courses],
     ['inschrijvingen', counts.enrollments],
     ['bewakingen', counts.monitors],

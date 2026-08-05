@@ -4,10 +4,23 @@ import { desc, eq } from 'drizzle-orm'
 
 import { db } from '@/db'
 import { alerts, courses, monitorSnapshots, monitors } from '@/db/schema'
-import type { Availability, MonitorState } from '@/db/schema'
+import type { AlertEvidence, Availability, MonitorState } from '@/db/schema'
 import type * as AiModule from '@/lib/ai'
 
-import { buildAlerts, pageGoneAlert, statusFor, type AlertDraft, type DiffState } from './diff'
+import {
+  FAILURES_BEFORE_ALARM,
+  NO_SNIPPETS,
+  buildAlerts,
+  repeatsPrevious,
+  scrapeFailedAlert,
+  scrapeRecoveredAlert,
+  statusFor,
+  type AlertDraft,
+  type CheckEvidence,
+  type DiffCourse,
+  type DiffState,
+  type ExtractSnippets,
+} from './diff'
 import { fetchPage } from './fetchPage'
 import { log, reason } from './log'
 
@@ -15,6 +28,9 @@ import { log, reason } from './log'
  * Een volledige controle van een bewaking: pagina ophalen, gegevens eruit
  * halen, vergelijken met de vorige meting en alleen schrijven als er iets
  * veranderd is.
+ *
+ * Elke melding krijgt bewijs mee. De heuristiek geeft daarom niet alleen de
+ * waarde terug maar ook het stukje tekst waar hij hem vandaan haalde.
  */
 
 export type MonitorRow = {
@@ -25,6 +41,7 @@ export type MonitorRow = {
   intervalMinutes: number
   status: MonitorState
   failureCount: number
+  lastError: string | null
   contentHash: string | null
 }
 
@@ -37,6 +54,7 @@ export type MonitorRaw = {
   interval_minutes: number
   status: MonitorState
   failure_count: number
+  last_error: string | null
   content_hash: string | null
 }
 
@@ -49,6 +67,7 @@ export function rowToMonitor(raw: MonitorRaw): MonitorRow {
     intervalMinutes: raw.interval_minutes,
     status: raw.status,
     failureCount: raw.failure_count,
+    lastError: raw.last_error,
     contentHash: raw.content_hash,
   }
 }
@@ -62,10 +81,16 @@ type Extraction = {
   availability: Availability
   seatsLeft: number | null
   changed: string[]
+  snippets: ExtractSnippets
 }
 
+type Method = 'ai' | 'heuristiek'
+
+type ExtractResult =
+  | { ok: true; data: Extraction; method: Method }
+  | { ok: false; method: Method | null; error: string }
+
 const MAX_BACKOFF_MINUTES = 24 * 60
-const FAILURES_BEFORE_ALERT = 3
 const ERROR_TEXT_LIMIT = 400
 
 function minutesFromNow(minutes: number): Date {
@@ -151,6 +176,35 @@ function readTitle(html: string): string | null {
   return null
 }
 
+/* ----------------------------------------------------------- fragmenten -- */
+
+/** Wat er gevonden is, plus het stukje pagina waar het stond. */
+type Found<T> = { value: T; snippet: string | null }
+
+const NOTHING = { value: null, snippet: null } as const
+
+const SNIPPET_PAD = 60
+const SNIPPET_MAX = 240
+
+/**
+ * Knipt een leesbaar stukje rond een treffer uit. Dit is het bewijs: de
+ * gebruiker moet de waarde kunnen terugvinden op de pagina zelf.
+ */
+function around(text: string, index: number, length: number): string | null {
+  if (index < 0 || index >= text.length) return null
+  const start = Math.max(0, index - SNIPPET_PAD)
+  const end = Math.min(text.length, index + length + SNIPPET_PAD)
+  const body = text.slice(start, end).trim()
+  if (!body) return null
+  const head = start > 0 ? '... ' : ''
+  const tail = end < text.length ? ' ...' : ''
+  return `${head}${body}${tail}`.slice(0, SNIPPET_MAX)
+}
+
+function snippetOf(text: string, match: RegExpExecArray): string | null {
+  return around(text, match.index, match[0].length)
+}
+
 /** "1.395,00" en "395" worden allebei centen. Een punt met drie cijfers erachter is een duizendtal. */
 function parseAmount(raw: string): number | null {
   let text = raw.replace(/\s/g, '')
@@ -168,7 +222,7 @@ function parseAmount(raw: string): number | null {
   return cents
 }
 
-function findPrice(text: string): number | null {
+function findPrice(text: string): Found<number | null> {
   const patterns = [
     /(?:€|eur\b|euro)\s*([0-9][0-9.,\s]{0,12}[0-9]|[0-9])/gi,
     /([0-9][0-9.,]{0,12}[0-9]|[0-9])\s*(?:€|euro\b)/gi,
@@ -177,11 +231,11 @@ function findPrice(text: string): number | null {
     let match = pattern.exec(text)
     while (match) {
       const cents = parseAmount(match[1])
-      if (cents !== null) return cents
+      if (cents !== null) return { value: cents, snippet: snippetOf(text, match) }
       match = pattern.exec(text)
     }
   }
-  return null
+  return NOTHING
 }
 
 function validDay(year: number, month: number, day: number): string | null {
@@ -195,8 +249,8 @@ function validDay(year: number, month: number, day: number): string | null {
 }
 
 /** Pakt de vroegste datum die nog kan kloppen als startdatum. */
-function findDate(text: string): string | null {
-  const found: string[] = []
+function findDate(text: string): Found<string | null> {
+  const found: { iso: string; snippet: string | null }[] = []
 
   const named = /\b(\d{1,2})\s*(?:e|de|ste)?\s+([a-z]{3,9})\.?\s+(\d{4})\b/gi
   let match = named.exec(text)
@@ -204,7 +258,7 @@ function findDate(text: string): string | null {
     const month = MONTHS[match[2].toLowerCase()]
     if (month) {
       const iso = validDay(Number(match[3]), month, Number(match[1]))
-      if (iso) found.push(iso)
+      if (iso) found.push({ iso, snippet: snippetOf(text, match) })
     }
     match = named.exec(text)
   }
@@ -213,24 +267,24 @@ function findDate(text: string): string | null {
   match = numeric.exec(text)
   while (match) {
     const iso = validDay(Number(match[3]), Number(match[2]), Number(match[1]))
-    if (iso) found.push(iso)
+    if (iso) found.push({ iso, snippet: snippetOf(text, match) })
     match = numeric.exec(text)
   }
 
-  const iso = /\b(\d{4})-(\d{2})-(\d{2})\b/g
-  match = iso.exec(text)
+  const isoPattern = /\b(\d{4})-(\d{2})-(\d{2})\b/g
+  match = isoPattern.exec(text)
   while (match) {
-    const value = validDay(Number(match[1]), Number(match[2]), Number(match[3]))
-    if (value) found.push(value)
-    match = iso.exec(text)
+    const iso = validDay(Number(match[1]), Number(match[2]), Number(match[3]))
+    if (iso) found.push({ iso, snippet: snippetOf(text, match) })
+    match = isoPattern.exec(text)
   }
 
-  if (found.length === 0) return null
-  found.sort()
-  return found[0]
+  if (found.length === 0) return NOTHING
+  found.sort((a, b) => a.iso.localeCompare(b.iso))
+  return { value: found[0].iso, snippet: found[0].snippet }
 }
 
-function findSeats(text: string): number | null {
+function findSeats(text: string): Found<number | null> {
   const patterns = [
     /\bnog\s+(\d{1,3})\s+(?:vrije\s+)?(?:plaatsen|plekken|plaats|plek)\b/i,
     /\b(\d{1,3})\s+(?:vrije\s+)?(?:plaatsen|plekken)\s+(?:beschikbaar|vrij|over)\b/i,
@@ -240,48 +294,95 @@ function findSeats(text: string): number | null {
     const match = pattern.exec(text)
     if (match) {
       const seats = Number(match[1])
-      if (Number.isInteger(seats) && seats >= 0 && seats < 500) return seats
+      if (Number.isInteger(seats) && seats >= 0 && seats < 500) {
+        return { value: seats, snippet: snippetOf(text, match) }
+      }
     }
   }
-  return null
+  return NOTHING
 }
 
-function findAvailability(text: string, seats: number | null): Availability {
-  const lower = text.toLowerCase()
+/**
+ * De beschikbaarheid komt uit losse signaalwoorden. We houden bij welk woord
+ * de doorslag gaf, anders staat er straks een conclusie in de melding zonder
+ * dat iemand kan zien waarop hij rust.
+ */
+function findAvailability(
+  text: string,
+  lower: string,
+  seats: Found<number | null>,
+): Found<Availability> {
+  // De index komt uit de kleine letters, dus het fragment moet daaruit komen
+  // zodra de lengtes verschillen. Anders wijst de index naar het verkeerde teken.
+  const source = lower.length === text.length ? text : lower
+  const snip = (match: RegExpExecArray): string | null => around(source, match.index, match[0].length)
+
+  const soldOutWords = /\b(uitverkocht|volgeboekt|volzet|geen plaatsen meer|niet meer beschikbaar)\b/
+  const volWord = /\bvol\b/
   const roomWords = /\b(vrije plaatsen|plaatsen beschikbaar|inschrijven mogelijk|direct inschrijven)\b/
-  const soldOut =
-    /\b(uitverkocht|volgeboekt|volzet|geen plaatsen meer|niet meer beschikbaar)\b/.test(lower) ||
-    /\bvol\b/.test(lower)
-  const waitlist = /\bwachtlijst\b/.test(lower)
+  const waitlistWord = /\bwachtlijst\b/
+
+  const soldOut = soldOutWords.exec(lower) ?? volWord.exec(lower)
+  const waitlist = waitlistWord.exec(lower)
+  const room = roomWords.exec(lower)
 
   // Wachtlijst is concreter dan vol: het zegt wat je nog kunt doen.
-  if (soldOut) return waitlist ? 'waitlist' : 'full'
-  if (waitlist && seats === null && !roomWords.test(lower)) return 'waitlist'
-  if (seats !== null) return seats === 0 ? 'full' : seats <= 5 ? 'limited' : 'open'
-  if (/\b(bijna vol|laatste plekken|nog enkele plaatsen)\b/.test(lower)) return 'limited'
-  if (roomWords.test(lower)) return 'open'
-  if (/\b(data volgen|nog geen data|datum volgt|geen geplande data)\b/.test(lower)) return 'unpublished'
-  return 'unknown'
+  if (soldOut) {
+    return waitlist
+      ? { value: 'waitlist', snippet: snip(waitlist) }
+      : { value: 'full', snippet: snip(soldOut) }
+  }
+  if (waitlist && seats.value === null && !room) {
+    return { value: 'waitlist', snippet: snip(waitlist) }
+  }
+  if (seats.value !== null) {
+    const value: Availability = seats.value === 0 ? 'full' : seats.value <= 5 ? 'limited' : 'open'
+    return { value, snippet: seats.snippet }
+  }
+
+  const almostFull = /\b(bijna vol|laatste plekken|nog enkele plaatsen)\b/.exec(lower)
+  if (almostFull) return { value: 'limited', snippet: snip(almostFull) }
+  if (room) return { value: 'open', snippet: snip(room) }
+
+  const later = /\b(data volgen|nog geen data|datum volgt|geen geplande data)\b/.exec(lower)
+  if (later) return { value: 'unpublished', snippet: snip(later) }
+
+  return { value: 'unknown', snippet: null }
 }
 
-/** De goedkope terugval als er geen AI-sleutel is. Leest tekst, geen DOM. */
+/**
+ * De goedkope terugval als er geen AI-sleutel is. Leest tekst, geen DOM, en
+ * geeft per waarde het fragment terug waar hij hem vandaan haalde.
+ */
 export function heuristicExtract(html: string): Extraction {
   const text = toText(html)
-  const priceCents = findPrice(text)
-  const seatsLeft = findSeats(text)
-  const startsOn = findDate(text)
-  const onRequest = /\b(prijs op aanvraag|op aanvraag|op offertebasis)\b/i.test(text)
-  const dateOpen = /\b(data volgen|datum volgt|in overleg|nog niet bekend|op aanvraag)\b/i.test(text)
+  const lower = text.toLowerCase()
+  const price = findPrice(text)
+  const seats = findSeats(text)
+  const date = findDate(text)
+  const availability = findAvailability(text, lower, seats)
+
+  const onRequest = /\b(prijs op aanvraag|op aanvraag|op offertebasis)\b/i.exec(text)
+  const dateOpen = /\b(data volgen|datum volgt|in overleg|nog niet bekend|op aanvraag)\b/i.exec(text)
+
+  const priceNote = price.value === null && onRequest ? 'op aanvraag' : null
+  const dateNote = date.value === null && dateOpen ? 'datum nog niet bekend' : null
 
   return {
     title: readTitle(html),
-    priceCents,
-    priceNote: priceCents === null && onRequest ? 'op aanvraag' : null,
-    startsOn,
-    dateNote: startsOn === null && dateOpen ? 'datum nog niet bekend' : null,
-    availability: findAvailability(text, seatsLeft),
-    seatsLeft,
+    priceCents: price.value,
+    priceNote,
+    startsOn: date.value,
+    dateNote,
+    availability: availability.value,
+    seatsLeft: seats.value,
     changed: [],
+    snippets: {
+      price: price.snippet ?? (onRequest ? snippetOf(text, onRequest) : null),
+      date: date.snippet ?? (dateOpen ? snippetOf(text, dateOpen) : null),
+      seats: seats.snippet,
+      availability: availability.snippet,
+    },
   }
 }
 
@@ -306,40 +407,58 @@ async function loadAi(): Promise<Ai | null> {
   return ai
 }
 
+/**
+ * Leest de pagina uit en gooit niet. Een mislukte uitlezing is een mislukte
+ * controle, en de melding daarover moet kunnen vertellen welke lezer het was.
+ */
 async function extract(
   monitor: MonitorRow,
   html: string,
   finalUrl: string,
   previous: DiffState | null,
-): Promise<{ data: Extraction; source: 'ai' | 'heuristiek' }> {
+): Promise<ExtractResult> {
   const helper = await loadAi()
+
   if (!helper || !helper.aiIsConfigured()) {
-    return { data: heuristicExtract(html), source: 'heuristiek' }
+    try {
+      return { ok: true, data: heuristicExtract(html), method: 'heuristiek' }
+    } catch (err) {
+      return { ok: false, method: 'heuristiek', error: reason(err) }
+    }
   }
-  const result = await helper.extractCoursePage({
-    url: finalUrl,
-    html,
-    previous: previous
-      ? {
-          priceCents: previous.priceCents,
-          startsOn: previous.startsOn,
-          availability: previous.availability,
-        }
-      : null,
-    ctx: { householdId: monitor.householdId },
-  })
-  return {
-    data: {
-      title: result.title,
-      priceCents: result.priceCents,
-      priceNote: result.priceNote,
-      startsOn: result.startsOn,
-      dateNote: result.dateNote,
-      availability: result.availability,
-      seatsLeft: result.seatsLeft,
-      changed: result.changed,
-    },
-    source: 'ai',
+
+  try {
+    const result = await helper.extractCoursePage({
+      url: finalUrl,
+      html,
+      previous: previous
+        ? {
+            priceCents: previous.priceCents,
+            startsOn: previous.startsOn,
+            availability: previous.availability,
+          }
+        : null,
+      ctx: { householdId: monitor.householdId },
+    })
+    return {
+      ok: true,
+      method: 'ai',
+      data: {
+        title: result.title,
+        priceCents: result.priceCents,
+        priceNote: result.priceNote,
+        startsOn: result.startsOn,
+        dateNote: result.dateNote,
+        availability: result.availability,
+        seatsLeft: result.seatsLeft,
+        changed: result.changed,
+        // Het model wijst geen fragment aan, dus laten we het leeg in plaats
+        // van er een te verzinnen.
+        snippets: NO_SNIPPETS,
+      },
+    }
+  } catch (err) {
+    return { ok: false, method: 'ai', error: reason(err) }
   }
 }
 
@@ -360,11 +479,24 @@ async function loadPrevious(monitorId: string): Promise<DiffState | null> {
   return rows[0] ?? null
 }
 
-async function loadCourse(courseId: string): Promise<{ title: string } | null> {
+async function loadCourse(courseId: string): Promise<DiffCourse> {
   const rows = await db
     .select({ title: courses.title })
     .from(courses)
     .where(eq(courses.id, courseId))
+    .limit(1)
+  return { title: rows[0]?.title ?? 'cursus' }
+}
+
+/** De laatste melding van deze bewaking, om herhaling te herkennen. */
+async function loadLastAlert(
+  monitorId: string,
+): Promise<{ kind: string; evidence: AlertEvidence | null } | null> {
+  const rows = await db
+    .select({ kind: alerts.kind, evidence: alerts.evidence })
+    .from(alerts)
+    .where(eq(alerts.monitorId, monitorId))
+    .orderBy(desc(alerts.createdAt))
     .limit(1)
   return rows[0] ?? null
 }
@@ -380,12 +512,18 @@ async function saveAlerts(monitor: MonitorRow, drafts: readonly AlertDraft[]): P
       kind: draft.kind,
       title: draft.title,
       body: draft.body,
+      evidence: draft.evidence,
     })),
   )
 }
 
 /** Niets veranderd: alleen de klok bijwerken, geen meting en geen melding. */
 async function markUnchanged(monitor: MonitorRow): Promise<void> {
+  // Een eerdere storing is voorbij zodra de pagina weer leesbaar is. Een alarm
+  // over de cursus zelf blijft staan, dat ging niet over het ophalen.
+  const healed =
+    (monitor.failureCount > 0 || monitor.status === 'error') && monitor.status !== 'alert'
+
   await db
     .update(monitors)
     .set({
@@ -393,42 +531,76 @@ async function markUnchanged(monitor: MonitorRow): Promise<void> {
       nextCheckAt: minutesFromNow(monitor.intervalMinutes),
       failureCount: 0,
       lastError: null,
-      // Een eerdere storing is voorbij zodra de pagina weer leesbaar is.
-      ...(monitor.status === 'error' ? { status: 'ok' as MonitorState } : {}),
+      ...(healed ? { status: 'ok' as MonitorState } : {}),
     })
     .where(eq(monitors.id, monitor.id))
 }
 
-async function handleFailure(monitor: MonitorRow, error: string): Promise<void> {
+/* --------------------------------------------------------------- storing -- */
+
+type FailureContext = {
+  error: string
+  httpStatus: number | null
+  method: Method | null
+  checkedAt: Date
+}
+
+/**
+ * Drie keer op rij mis is een kapotte bewaking, daaronder is het een storing.
+ * Onder die grens blijft een alarm dat al over de cursus zelf ging staan, want
+ * dat is niet opgelost doordat het ophalen misging. Vanaf de derde mislukking
+ * wint de storing wel, want dan is niet meer te zeggen of het alarm nog klopt.
+ */
+function failureStatus(previous: MonitorState, failures: number): MonitorState {
+  if (failures >= FAILURES_BEFORE_ALARM) return 'error'
+  return previous === 'alert' ? 'alert' : 'attention'
+}
+
+/**
+ * Een mislukte controle levert meteen een melding op, met de fout en de status
+ * in het bewijs. Dezelfde soort met dezelfde fout meldt niet nog een keer,
+ * anders mailt een dode link elke tick.
+ */
+async function handleFailure(monitor: MonitorRow, ctx: FailureContext): Promise<void> {
   const failures = monitor.failureCount + 1
   const backoff = Math.min(
     monitor.intervalMinutes * 2 ** Math.min(failures, 4),
     MAX_BACKOFF_MINUTES,
   )
-  const status: MonitorState = failures >= FAILURES_BEFORE_ALERT ? 'error' : monitor.status
+  const status = failureStatus(monitor.status, failures)
+  const error = ctx.error.slice(0, ERROR_TEXT_LIMIT)
 
   await db
     .update(monitors)
     .set({
-      lastCheckedAt: new Date(),
+      lastCheckedAt: ctx.checkedAt,
       nextCheckAt: minutesFromNow(backoff),
       failureCount: failures,
-      lastError: error.slice(0, ERROR_TEXT_LIMIT),
+      lastError: error,
       status,
     })
     .where(eq(monitors.id, monitor.id))
 
-  // Precies bij de derde keer een melding, daarna is het bekend.
-  if (failures === FAILURES_BEFORE_ALERT) {
-    const course = await loadCourse(monitor.courseId)
-    await saveAlerts(monitor, [pageGoneAlert({ title: course?.title ?? 'cursus' }, error)])
-  }
+  const draft = scrapeFailedAlert(await loadCourse(monitor.courseId), {
+    url: monitor.url,
+    method: ctx.method,
+    httpStatus: ctx.httpStatus,
+    checkedAt: ctx.checkedAt.toISOString(),
+    error,
+    failureCount: failures,
+  })
+
+  const repeated = repeatsPrevious(await loadLastAlert(monitor.id), draft)
+  if (!repeated) await saveAlerts(monitor, [draft])
 
   log.warn('controle mislukt', {
     monitorId: monitor.id,
     url: monitor.url,
     failures,
     backoffMinutes: backoff,
+    httpStatus: ctx.httpStatus,
+    method: ctx.method,
+    alert: repeated ? null : draft.kind,
     error,
   })
 }
@@ -437,24 +609,72 @@ async function handleFailure(monitor: MonitorRow, error: string): Promise<void> 
 
 export async function checkMonitor(monitor: MonitorRow): Promise<void> {
   const started = Date.now()
+
   const page = await fetchPage(monitor.url)
+  // Pas nu de klok lezen: het ophalen wacht op de beleefdheidspauze, dus een
+  // tijd van vóór de fetch zou het bewijs een verkeerd moment geven.
+  const checkedAt = new Date()
+
   if (!page.ok) {
-    await handleFailure(monitor, page.error)
+    await handleFailure(monitor, {
+      error: page.error,
+      httpStatus: page.status,
+      method: null,
+      checkedAt,
+    })
     return
   }
 
   const previous = await loadPrevious(monitor.id)
-
-  let extraction: { data: Extraction; source: 'ai' | 'heuristiek' }
-  try {
-    extraction = await extract(monitor, page.html, page.finalUrl, previous)
-  } catch (err) {
-    await handleFailure(monitor, `de pagina kon niet gelezen worden: ${reason(err)}`)
+  const extraction = await extract(monitor, page.html, page.finalUrl, previous)
+  if (!extraction.ok) {
+    await handleFailure(monitor, {
+      error: `de pagina kon niet gelezen worden: ${extraction.error}`,
+      httpStatus: page.status,
+      method: extraction.method,
+      checkedAt,
+    })
     return
   }
 
   const data = extraction.data
   const hash = payloadHash(data)
+
+  // De titel komt uit de database en is voor elke melding van deze controle
+  // dezelfde, dus we halen hem hooguit een keer op.
+  let course: DiffCourse | null = null
+  const courseOf = async (): Promise<DiffCourse> => {
+    course ??= await loadCourse(monitor.courseId)
+    return course
+  }
+
+  const evidence: CheckEvidence = {
+    url: page.finalUrl,
+    method: extraction.method,
+    httpStatus: page.status,
+    checkedAt: checkedAt.toISOString(),
+    snippets: data.snippets,
+  }
+
+  // Herstel is nieuws, ook als er verder niets veranderde. Daarom vóór de
+  // korte weg van de hash.
+  if (monitor.failureCount > 0) {
+    await saveAlerts(monitor, [
+      scrapeRecoveredAlert(await courseOf(), {
+        url: page.finalUrl,
+        method: extraction.method,
+        httpStatus: page.status,
+        checkedAt: checkedAt.toISOString(),
+        failureCount: monitor.failureCount,
+        lastError: monitor.lastError,
+      }),
+    ])
+    log.info('bewaking hersteld', {
+      monitorId: monitor.id,
+      url: page.finalUrl,
+      failures: monitor.failureCount,
+    })
+  }
 
   if (hash === monitor.contentHash) {
     await markUnchanged(monitor)
@@ -471,7 +691,9 @@ export async function checkMonitor(monitor: MonitorRow): Promise<void> {
 
   await db.insert(monitorSnapshots).values({
     monitorId: monitor.id,
+    checkedAt,
     httpStatus: page.status,
+    method: extraction.method,
     priceCents: data.priceCents,
     priceNote: data.priceNote,
     startsOn: data.startsOn,
@@ -482,8 +704,11 @@ export async function checkMonitor(monitor: MonitorRow): Promise<void> {
     raw: {
       finalUrl: page.finalUrl,
       title: data.title,
-      source: extraction.source,
+      source: extraction.method,
       changed: data.changed,
+      // De fragmenten blijven ook bewaard als er geen melding uit kwam, zodat
+      // een oude meting later nog na te lopen is.
+      snippets: data.snippets,
     },
   })
 
@@ -496,8 +721,7 @@ export async function checkMonitor(monitor: MonitorRow): Promise<void> {
   if (data.availability !== 'unknown') patch.availability = data.availability
   await db.update(courses).set(patch).where(eq(courses.id, monitor.courseId))
 
-  const course = await loadCourse(monitor.courseId)
-  const drafts = buildAlerts(previous, next, { title: course?.title ?? 'cursus' })
+  const drafts = buildAlerts(previous, next, await courseOf(), evidence)
   await saveAlerts(monitor, drafts)
 
   await db
@@ -505,7 +729,7 @@ export async function checkMonitor(monitor: MonitorRow): Promise<void> {
     .set({
       contentHash: hash,
       status: statusFor(drafts, next),
-      lastCheckedAt: new Date(),
+      lastCheckedAt: checkedAt,
       nextCheckAt: minutesFromNow(monitor.intervalMinutes),
       failureCount: 0,
       lastError: null,
@@ -515,7 +739,8 @@ export async function checkMonitor(monitor: MonitorRow): Promise<void> {
   log.info('wijziging gevonden', {
     monitorId: monitor.id,
     url: monitor.url,
-    source: extraction.source,
+    method: extraction.method,
+    httpStatus: page.status,
     alerts: drafts.length,
     kinds: drafts.map((d) => d.kind),
     ms: Date.now() - started,
